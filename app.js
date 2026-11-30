@@ -370,7 +370,13 @@ async function handle(request, response) {
     if (request.method === 'POST' && url.pathname === '/api/update/install') {
       const result = await updater.install();
       json(response, 200, result);
-      setTimeout(async () => { await closeBrowser().catch(() => {}); if (trayProcess) trayProcess.kill(); server.close(() => process.exit(0)); }, 300);
+      setTimeout(async () => {
+        // The installer can only replace the runtime once this process exits.
+        setTimeout(() => process.exit(0), 10_000).unref();
+        await closeBrowser().catch(() => {});
+        if (trayProcess) trayProcess.kill();
+        server.close(() => process.exit(0));
+      }, 300);
       return;
     }
     if (request.method === 'POST' && url.pathname === '/api/backup/export') {
