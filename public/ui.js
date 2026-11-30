@@ -55,13 +55,14 @@ const priorityNames = { high: '高优先级', medium: '中优先级', low: '低�
 const syncErrorNames = { login: '需要重新登录', network: '网络连接失败', parse: '页面解析失败', page: '页面不匹配', unknown: '同步失败' };
 const staleAfterMs = 6 * 60 * 60 * 1000;
 
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, signal) {
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   if (window.UBC_NATIVE_TOKEN) headers['X-UBC-Native-Token'] = window.UBC_NATIVE_TOKEN;
   const response = await fetch(path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   const data = await response.json();
   if (!response.ok) {
@@ -1377,16 +1378,17 @@ function renderSettings() {
 
 function renderUpdateStatus() {
   const manual = updateStatus.updateMode === 'manual';
+  const updating = ['installing', 'restarting'].includes(updateStatus.kind);
   const labels = {
     idle: '尚未检查更新。', checking: '正在检查 GitHub 更新…', current: '当前已是最新版本。',
     available: `发现新版本 ${updateStatus.release?.version || ''}。`,
     no_package: '暂时没有可安装的发布包。',
-    error: updateStatus.error || '更新检查失败。', installing: '正在下载安装更新包…',
+    error: updateStatus.error || '更新检查失败。', installing: '正在下载并校验更新包…',
+    restarting: '正在安装更新并重启…',
   };
-  const lastFailure = updateStatus.kind === 'available' && updateStatus.lastResult?.state === 'failed' &&
-    updateStatus.lastResult.version === updateStatus.release?.version;
+  const lastFailure = !updating && updateStatus.lastResult?.state === 'failed';
   $('update-status').textContent = lastFailure
-    ? `上次更新 ${updateStatus.lastResult.version} 失败，已恢复旧版：${updateStatus.lastResult.detail}`
+    ? `上次更新 ${updateStatus.lastResult.version} 失败：${updateStatus.lastResult.detail}`
     : updateStatus.kind === 'available' && manual
       ? '发现新版本。请下载对应架构的 DMG 或 ZIP 并手动安装。'
     : updateStatus.kind === 'available' && updateStatus.canInstall === false
@@ -1400,7 +1402,7 @@ function renderUpdateStatus() {
   $('download-update').href = available && manual ? updateStatus.release?.assetUrl || '#' : '#';
   $('download-update-zip').hidden = !available || !manual || !updateStatus.release?.zipUrl;
   $('download-update-zip').href = available && manual ? updateStatus.release?.zipUrl || '#' : '#';
-  $('check-update').disabled = updateStatus.kind === 'checking' || updateStatus.kind === 'installing';
+  $('check-update').disabled = updateStatus.kind === 'checking' || updating;
   $('update-notes').hidden = !available || !updateStatus.release?.notes;
   $('update-notes').textContent = available ? updateStatus.release?.notes || '' : '';
 }
@@ -1430,9 +1432,29 @@ async function installUpdate() {
   renderUpdateStatus();
   try {
     const result = await api('/api/update/install', 'POST', {});
+    updateStatus = { ...updateStatus, kind: 'restarting' };
+    renderUpdateStatus();
     message(result.message);
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 750));
+      const status = await api('/api/update', 'GET', undefined, AbortSignal.timeout(2000)).catch(() => null);
+      const outcome = status?.lastResult;
+      if (!outcome || outcome.attempt !== result.attempt) continue;
+      if (outcome.state === 'failed') {
+        updateStatus = status;
+        renderUpdateStatus();
+        message($('update-status').textContent, true);
+        return;
+      }
+      if (status.currentVersion === result.version && outcome.state === 'success') {
+        window.location.reload();
+        return;
+      }
+    }
+    throw new Error('等待应用重启超时。请重新打开应用查看更新结果。');
   } catch (error) {
-    updateStatus = { ...updateStatus, kind: 'error', error: error.message };
+    updateStatus = { ...updateStatus, kind: 'error', error: error.message, lastResult: null };
     renderUpdateStatus();
     message(error.message, true);
   }

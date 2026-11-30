@@ -101,10 +101,13 @@ test('a successful release check is reused across app restarts for six hours', a
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('verified archive is handed to the detached installer, invalid checksum blocks installation', async () => {
+test('the updater authorizes installation only after checksum and installer readiness', async () => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'ubc-update-test-'));
   let valid = true;
-  let launched = false;
+  let ready = false;
+  let launches = 0;
+  let stage;
+  fs.writeFileSync(path.join(temporary, 'install-update.ps1'), 'fixture');
   const download = async (url, target) => {
     assert.match(url, /^https:\/\/github\.com\/AnonChihaya0908\/ubc-assignment-manager\/releases\/download\//);
     assert.doesNotMatch(url, /token|PRIVATE/i);
@@ -114,26 +117,39 @@ test('verified archive is handed to the detached installer, invalid checksum blo
       ? `${valid ? crypto.createHash('sha256').update(bytes).digest('hex') : '0'.repeat(64)}  ubc-assignment-manager-1.4.0-windows.zip`
       : bytes);
   };
-  const start = (program, args) => {
+  const start = (program, args, options) => {
     assert.equal(program, 'powershell.exe');
-    assert.ok(args.includes('install-update.ps1') === false);
-    assert.ok(args.some(arg => String(arg).endsWith('install-update.ps1')));
-    launched = true;
+    assert.equal(options.windowsHide, true);
+    assert.notEqual(options.detached, true);
+    assert.ok(args.includes('-Launch'));
+    stage = args[args.indexOf('-StageDirectory') + 1];
+    assert.equal(args[args.indexOf('-File') + 1], path.join(stage, 'install-update.ps1'));
+    assert.equal(fs.existsSync(path.join(stage, 'apply')), false);
+    launches++;
     const child = new EventEmitter();
-    child.pid = 1234;
-    child.unref = () => {};
+    queueMicrotask(() => {
+      if (ready) fs.writeFileSync(path.join(stage, 'ready'), '');
+      child.emit('exit', 0);
+    });
     return child;
   };
   try {
     const updater = createUpdater({ fetchImpl: async () => Response.json(release), download, start,
       directory: temporary, appDirectory: temporary, platform: 'win32' });
     await updater.check();
-    await updater.install();
-    assert.equal(launched, true);
     valid = false;
-    launched = false;
     await assert.rejects(updater.install(), /校验失败/);
-    assert.equal(launched, false);
+    assert.equal(launches, 0);
+    valid = true;
+    await assert.rejects(updater.install(), /未确认接手/);
+    assert.equal(updater.status().installing, false);
+    assert.equal(fs.existsSync(stage), false);
+    ready = true;
+    const installed = await updater.install();
+    assert.equal(installed.attempt, path.basename(stage));
+    assert.equal(installed.version, '1.4.0');
+    assert.equal(fs.existsSync(path.join(stage, 'apply')), true);
+    await assert.rejects(updater.install(), /更新正在进行/);
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
@@ -154,14 +170,17 @@ test('Windows installer restores the old program and user data when the new app 
           fs.mkdirSync(path.join(root, folder));
           fs.writeFileSync(path.join(root, folder, 'marker.txt'), root === app ? 'old' : 'new');
         }
-        for (const file of ['notify.ps1', 'README.md', 'install-update.ps1']) fs.writeFileSync(path.join(root, file), root === app ? 'old' : 'new');
+        for (const file of ['notify.ps1', 'tray.ps1', 'README.md', 'install-update.ps1']) fs.writeFileSync(path.join(root, file), root === app ? 'old' : 'new');
         fs.copyFileSync(executable, path.join(root, 'UBC作业管理工具.exe'));
+        fs.copyFileSync(executable, path.join(root, '卸载 UBC作业管理工具.exe'));
+        fs.copyFileSync(executable, path.join(root, 'runtime', 'node.exe'));
         fs.writeFileSync(path.join(root, 'app.js'), root === app ? 'old' : 'new');
         fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version: root === app ? '1.1.0' : '1.2.0' }));
       }
       fs.mkdirSync(path.join(app, '.local-data'));
       fs.writeFileSync(path.join(app, '.local-data', 'private.txt'), 'preserve me');
       fs.mkdirSync(stage, { recursive: true });
+      fs.writeFileSync(path.join(stage, 'apply'), '');
       const archive = path.join(stage, 'ubc-assignment-manager-1.2.0-windows.zip');
       const packer = path.join(temporary, 'pack.ps1');
       fs.writeFileSync(packer, 'param([string]$SourceDir,[string]$Archive)\nCompress-Archive -LiteralPath $SourceDir -DestinationPath $Archive -Force\n');
@@ -177,10 +196,11 @@ test('Windows installer restores the old program and user data when the new app 
       assert.equal(installer.status, 0, installer.stderr);
       const result = JSON.parse(fs.readFileSync(path.join(updates, 'last-update.json'), 'utf8').replace(/^\uFEFF/, ''));
       assert.equal(result.state, 'failed');
+      assert.match(result.detail, /新版应用未能启动。 已恢复旧版。/);
       assert.equal(fs.readFileSync(path.join(app, 'app.js'), 'utf8'), 'old');
       assert.equal(fs.readFileSync(path.join(app, 'lib', 'marker.txt'), 'utf8'), 'old');
       assert.equal(fs.readFileSync(path.join(app, '.local-data', 'private.txt'), 'utf8'), 'preserve me');
     } finally {
-      fs.rmSync(temporary, { recursive: true, force: true });
+      fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
   });
